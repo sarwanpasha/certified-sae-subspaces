@@ -17,6 +17,19 @@ def somp(D, T, k):
         Rw = D - Q @ (Q.T @ D); nr = (Rw ** 2).sum(0); sc = ((R.T @ Rw) ** 2).sum(0) / np.maximum(nr, 1e-12); sc[nr < 1e-10] = -1; sc[S] = -1
         i = int(sc.argmax()); S.append(i); q = Rw[:, i] / np.sqrt(nr[i]); Q = np.c_[Q, q]; R = R - np.outer(q, q @ R)
     return S
+def somp_plain(D, T, k):   # simultaneous OMP: score ||R^T d_i|| without residual normalisation, refit by least squares
+    R = T.copy(); S = []
+    for _ in range(k):
+        sc = ((R.T @ D) ** 2).sum(0); sc[S] = -1; S.append(int(sc.argmax())); DS = D[:, S]
+        R = T - DS @ np.linalg.lstsq(DS, T, rcond=None)[0]
+    return S
+def group_lasso(D, T, k, iters=400):   # row-sparse convex relaxation, regularisation path until k active rows
+    Lc = np.linalg.norm(D, 2) ** 2; lam_max = np.linalg.norm(D.T @ T, axis=1).max(); X = np.zeros((D.shape[1], T.shape[1]))
+    for lam in lam_max * np.geomspace(0.9, 1e-3, 30):
+        for _ in range(iters // 10):
+            G = X - D.T @ (D @ X - T) / Lc; nr = np.linalg.norm(G, axis=1, keepdims=True); X = np.maximum(0, 1 - lam / Lc / np.maximum(nr, 1e-12)) * G
+        if (np.linalg.norm(X, axis=1) > 1e-9).sum() >= k: break
+    return list(np.argsort(-np.linalg.norm(X, axis=1))[:k])
 def ols(D, H, Y, k):
     A = H @ D; A = A - A.mean(0); R = Y - Y.mean(0); Qd = np.zeros((len(A), 0)); S = []
     for _ in range(k):
@@ -45,7 +58,10 @@ def run(mu, q, seed, d=128, m=1024, s=8, c=4, n=3000, split=3):
     for j in range(m):
         zj = Z[:, j]; grp = [zj[y[tr] == g] for g in range(c)]; mb = zj.mean()
         ssb = sum(len(gg) * (gg.mean() - mb) ** 2 for gg in grp if len(gg)); ssw = sum(((gg - gg.mean()) ** 2).sum() for gg in grp if len(gg)); F.append(ssb / (ssw + 1e-9))
-    sel = dict(md=list(np.argsort(-np.abs(Z.mean(0) - Zb.mean(0)))[:s]), anova=list(np.argsort(-np.array(F))[:s]), cert=somp(D, Sxy, s), ols=ols(D, H[tr], Y, s))
+    lam = 1e-2 * np.trace(Hc.T @ Hc / tr.sum()) / d; Bh = np.linalg.solve(Hc.T @ Hc / tr.sum() + lam * np.eye(d), Sxy)
+    both = np.c_[Sxy / np.linalg.norm(Sxy), Bh / np.linalg.norm(Bh)]
+    sel = dict(md=list(np.argsort(-np.abs(Z.mean(0) - Zb.mean(0)))[:s]), anova=list(np.argsort(-np.array(F))[:s]), cert=somp(D, Sxy, s), ols=ols(D, H[tr], Y, s),
+               somp_plain=somp_plain(D, Sxy, s), group_lasso=group_lasso(D, Sxy, s), cert_both=somp(D, both, s), cert_both6=somp(D, both, 6))
     full = ridge_acc(H[tr], y[tr], H[te], y[te], c); maj = np.mean(y[te] == np.bincount(y[tr]).argmax()); out = {}
     for k, Ssel in sel.items():
         Q, _ = np.linalg.qr(D[:, Ssel]); ai = ridge_acc(H[tr] @ Q, y[tr], H[te] @ Q, y[te], c)

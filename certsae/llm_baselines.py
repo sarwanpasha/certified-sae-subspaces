@@ -13,18 +13,24 @@ ap.add_argument('--root', default=os.environ.get('CERTSAE_ROOT', './outputs'))
 ap.add_argument('--cell', required=True, choices=['gemma_L40', 'llamascope_L25', 'goodfire_L19', 'qwen_L27'])
 ap.add_argument('--fold', type=int, required=True); ap.add_argument('--bs', type=int, default=16)
 ap.add_argument('--das_steps', type=int, default=300)
+ap.add_argument('--task', default='mmlu', choices=['mmlu', 'sst2', 'ioi'])
 a = ap.parse_args(); t0 = time.time(); dev = 'cuda'
 CELLS = dict(gemma_L40=('google/gemma-2-9b-it', 'gemma', 40), llamascope_L25=('meta-llama/Llama-3.1-8B-Instruct', 'llamascope', 25),
              goodfire_L19=('meta-llama/Llama-3.1-8B-Instruct', 'goodfire', 19), qwen_L27=('Qwen/Qwen2.5-7B-Instruct', 'qwen', 27))
 MODEL, FAM, L = CELLS[a.cell]
-OUTF = f'{a.root}/results/llm_baselines/{a.cell}_f{a.fold}.json'; os.makedirs(os.path.dirname(OUTF), exist_ok=True)
+OUTF = f'{a.root}/results/llm_baselines/{a.task}_{a.cell}_f{a.fold}.json'; os.makedirs(os.path.dirname(OUTF), exist_ok=True)
 if os.path.exists(OUTF): print('done already'); sys.exit(0)
 torch.manual_seed(a.fold); np.random.seed(a.fold); random.seed(a.fold)
 # ---------------- SAE (decoder rows unit-normalised; raw norms kept for attribution) ----------------
 def load_sae():
     if FAM == 'gemma':
         repo = 'google/gemma-scope-9b-pt-res'; c = []
-        for f in list_repo_files(repo):
+        try: files = list_repo_files(repo)
+        except Exception:   # offline: use the files already present in the local cache
+            import glob
+            root = os.path.join(os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface')), 'hub', 'models--google--gemma-scope-9b-pt-res', 'snapshots')
+            files = [p.split('/snapshots/')[1].split('/', 1)[1] for p in glob.glob(f'{root}/*/layer_*/width_16k/average_l0_*/params.npz')]
+        for f in files:
             m = re.match(rf'layer_{L}/width_16k/average_l0_(\d+)/params.npz', f)
             if m: c.append((abs(int(m.group(1)) - 100), f))
         p = np.load(hf_hub_download(repo, sorted(c)[0][1]))
@@ -62,14 +68,38 @@ kw = dict(torch_dtype=torch.bfloat16, device_map='cuda')
 if 'gemma' in MODEL: kw['attn_implementation'] = 'eager'
 model = AutoModelForCausalLM.from_pretrained(MODEL, **kw).eval()
 for p in model.parameters(): p.requires_grad_(False)
-letters = [tok.encode(' ' + c, add_special_tokens=False)[-1] for c in 'ABCD']
-def mmlu_prompt(ex):
-    q = ex['question'].strip() + '\n' + '\n'.join(f'{"ABCD"[i]}. {c}' for i, c in enumerate(ex['choices'])); return q + '\nAnswer:'
-ds = load_dataset('cais/mmlu', 'all', split='test'); idx = list(range(len(ds))); random.Random(0).shuffle(idx); idx = idx[:2000]
-P_mmlu = [mmlu_prompt(ds[i]) for i in idx]; gold = torch.tensor([ds[i]['answer'] for i in idx])
+def first_tok(w): return tok.encode(w, add_special_tokens=False)[0]
+SUPER = {'stem': ['abstract_algebra','anatomy','astronomy','college_biology','college_chemistry','college_computer_science','college_mathematics','college_physics','computer_security','conceptual_physics','electrical_engineering','elementary_mathematics','high_school_biology','high_school_chemistry','high_school_computer_science','high_school_mathematics','high_school_physics','high_school_statistics','machine_learning'],
+ 'hum': ['formal_logic','high_school_european_history','high_school_us_history','high_school_world_history','international_law','jurisprudence','logical_fallacies','moral_disputes','moral_scenarios','philosophy','prehistory','professional_law','world_religions'],
+ 'soc': ['econometrics','high_school_geography','high_school_government_and_politics','high_school_macroeconomics','high_school_microeconomics','high_school_psychology','human_sexuality','professional_psychology','public_relations','security_studies','sociology','us_foreign_policy']}
+def supercat(sub): return next((i for i, k in enumerate(['stem', 'hum', 'soc']) if sub in SUPER[k]), 3)
+TARGETS = {}
+if a.task == 'mmlu':
+    def mmlu_prompt(ex):
+        q = ex['question'].strip() + '\n' + '\n'.join(f'{"ABCD"[i]}. {c}' for i, c in enumerate(ex['choices'])); return q + '\nAnswer:'
+    ds = load_dataset('cais/mmlu', 'all', split='test'); idx = list(range(len(ds))); random.Random(0).shuffle(idx); idx = idx[:2000]
+    P_mmlu = [mmlu_prompt(ds[i]) for i in idx]; gold = torch.tensor([ds[i]['answer'] for i in idx])
+    letters = [tok.encode(' ' + c, add_special_tokens=False)[-1] for c in 'ABCD']; CAND = torch.tensor([letters] * len(P_mmlu))
+    TARGETS['gold'] = (gold, 4); TARGETS['subject'] = (torch.tensor([supercat(ds[i]['subject']) for i in idx]), 4)
+elif a.task == 'sst2':
+    ds = load_dataset('nyu-mll/glue', 'sst2', split='validation')
+    P_mmlu = [f"Review: {e['sentence'].strip()}\nSentiment (positive or negative):" for e in ds]; gold = torch.tensor(ds['label'])
+    CAND = torch.tensor([[first_tok(' negative'), first_tok(' positive')]] * len(P_mmlu)); TARGETS['gold'] = (gold, 2)
+else:
+    names = [n for n in ['Mary', 'John', 'Tom', 'James', 'Anna', 'Sarah', 'Paul', 'Mark', 'Kate', 'Lisa', 'David', 'Emma', 'Peter', 'Laura', 'Simon', 'Alice', 'Robert', 'Linda', 'Daniel', 'Grace']
+             if len(tok.encode(' ' + n, add_special_tokens=False)) == 1]
+    T = ['When {A} and {B} went to the store, {S} gave a drink to', 'After {A} and {B} went to the park, {S} handed a ball to',
+         'When {A} and {B} got a snack at the cafe, {S} decided to give it to', 'Then, {A} and {B} were working at the office. {S} sent an email to',
+         'While {A} and {B} were at the beach, {S} threw a frisbee to', 'Since {A} and {B} were cooking dinner, {S} passed the salt to']
+    rr = random.Random(0); P_mmlu, CL, G = [], [], []
+    for _ in range(1000):
+        A_, B_ = rr.sample(names, 2); io = rr.randint(0, 1); S_ = B_ if io == 0 else A_
+        P_mmlu.append(rr.choice(T).format(A=A_, B=B_, S=S_)); CL.append([first_tok(' ' + A_), first_tok(' ' + B_)]); G.append(io)
+    CAND = torch.tensor(CL); gold = torch.tensor(G); TARGETS['gold'] = (gold, 2)
+N = len(P_mmlu); C = CAND.shape[1]
 al = load_dataset('tatsu-lab/alpaca', split='train'); aidx = list(range(len(al))); random.Random(0).shuffle(aidx)
 P_alp = [al[i]['instruction'] + ('\n' + al[i]['input'] if al[i]['input'] else '') for i in aidx[:1000]]
-perm = np.random.RandomState(0).permutation(2000); fold = np.zeros(2000, dtype=int); fold[perm] = np.arange(2000) % 5
+perm = np.random.RandomState(0).permutation(N); fold = np.zeros(N, dtype=int); fold[perm] = np.arange(N) % 5
 tr, te = np.where(fold != a.fold)[0], np.where(fold == a.fold)[0]
 block = model.model.layers[L]; HOOK = {'f': None}
 def hook(mod, inp, out):
@@ -77,27 +107,28 @@ def hook(mod, inp, out):
     h = out[0] if isinstance(out, tuple) else out; h2 = HOOK['f'](h)
     return (h2,) + tuple(out[1:]) if isinstance(out, tuple) else h2
 block.register_forward_hook(hook)
-def fwd(prompts, fn=None, grad=False, full=False):
+def fwd(prompts, fn=None, grad=False, full=False, cand=None):
     enc = tok(prompts, return_tensors='pt', padding=True, truncation=True, max_length=1024).to(dev)
     HOOK['f'] = fn
     try:
         with torch.set_grad_enabled(grad):
             lg = model(**enc, logits_to_keep=1).logits[:, -1].float()
     finally: HOOK['f'] = None
-    return lg if full else lg[:, letters]
+    return lg if full else lg.gather(1, cand.to(dev))
 @torch.no_grad()
-def collect(prompts):
+def collect(prompts, cand=None):
     Hs, Pr = [], []
     def cap(h): Hs.append(h[:, -1].float().clone()); return h
     for i in range(0, len(prompts), a.bs):
-        Pr.append(fwd(prompts[i:i + a.bs], cap).argmax(-1).cpu())
-    return torch.cat(Hs), torch.cat(Pr)
-H, pred = collect(P_mmlu); Hb, _ = collect(P_alp)
+        out = fwd(prompts[i:i + a.bs], cap, full=cand is None, cand=None if cand is None else cand[i:i + a.bs])
+        if cand is not None: Pr.append(out.argmax(-1).cpu())
+    return torch.cat(Hs), (torch.cat(Pr) if Pr else None)
+H, pred = collect(P_mmlu, CAND); Hb, _ = collect(P_alp)
 print('clean acc', (pred == gold).float().mean().item(), f'{time.time()-t0:.0f}s', flush=True)
 # ---------------- selections on the training fold ----------------
 def orth(M):
     U, Sv, _ = torch.linalg.svd(M.double(), full_matrices=False); return U[:, Sv > Sv[0] * 1e-6].float()
-Xtr = H[tr].double(); mu = Xtr.mean(0); Xc = Xtr - mu; Y = Fn.one_hot(pred[tr], 4).double().to(dev); Yc = Y - Y.mean(0)
+Xtr = H[tr].double(); mu = Xtr.mean(0); Xc = Xtr - mu; Y = Fn.one_hot(pred[tr], C).double().to(dev); Yc = Y - Y.mean(0)
 Sig = Xc.T @ Xc / len(tr); Sxy = Xc.T @ Yc / len(tr)
 beta = torch.linalg.solve(Sig + 1e-2 * torch.trace(Sig) / d * torch.eye(d, dtype=Sig.dtype, device=dev), Sxy)
 def somp(T, k):
@@ -114,54 +145,101 @@ zbar = Ztr.mean(0); score = torch.zeros(m, device=dev); sub = tr[:512]
 for i in range(0, len(sub), 8):
     b = sub[i:i + 8]; delta = torch.zeros(len(b), d, device=dev, requires_grad=True)
     def addd(h, delta=delta): h = h.clone(); h[:, -1] = h[:, -1] + delta.to(h.dtype); return h
-    lg = fwd([P_mmlu[j] for j in b], addd, grad=True); y = pred[b].to(dev)
+    lg = fwd([P_mmlu[j] for j in b], addd, grad=True, cand=CAND[b]); y = pred[b].to(dev)
     (lg.log_softmax(-1)[torch.arange(len(b)), y]).sum().backward()
     g = delta.grad.float(); z = encode(H[b])
     score += ((zbar - z) * dnorm * (g @ W)).abs().sum(0)
 atp = score.argsort(descending=True)
-sub_ = {'dense_beta|0': orth(beta), 'dense_cov|0': orth(Sxy)}
-oc = somp(Sxy, 50)
+lam0 = torch.trace(Sig) / d; I_d = torch.eye(d, dtype=Sig.dtype, device=dev)
+def ridge(S_, al): return torch.linalg.solve(Sig + al * lam0 * I_d, S_)
+ev, EV = torch.linalg.eigh(Sig); ev = ev.clamp_min(1e-6 * ev.max())
+Wh = (EV * ev.rsqrt()) @ EV.T; Wi = (EV * ev.sqrt()) @ EV.T
+def leace_full(S_):
+    P_ = orth(Wh @ S_).double(); return (Wi @ P_ @ P_.T @ Wh).float(), mu.float(), None
+def leace_coords(Q, S_):
+    Qd = Q.double(); Su = Qd.T @ Sig @ Qd; e2, U2 = torch.linalg.eigh(Su); e2 = e2.clamp_min(1e-6 * e2.max())
+    Wu = (U2 * e2.rsqrt()) @ U2.T; Wui = (U2 * e2.sqrt()) @ U2.T; P_ = orth(Wu @ (Qd.T @ S_)).double()
+    return (Wui @ P_ @ P_.T @ Wu).float(), (Qd.T @ mu).float(), Q.float()
+ER = {}   # key -> ('orth', Q) or ('leace', (A, mu, Q|None))
+for al in [1e-6, 1e-4, 1e-2, 1.0, 1e2, 1e4]: ER[f'ridge|{al:g}'] = ('orth', orth(ridge(Sxy, al)))
+ER['dense_beta|0'] = ER['ridge|0.01']; ER['dense_cov|0'] = ('orth', orth(Sxy)); ER['leace_full|0'] = ('leace', leace_full(Sxy))
+oc = somp(Sxy, 50); both = torch.cat([Sxy / Sxy.norm(), beta / beta.norm()], 1); ob = somp(both, 20)
 for k in [5, 20, 50]:
-    sub_[f'md_task|{k}'] = orth(W[:, md.argsort(descending=True)[:k]]); sub_[f'atp|{k}'] = orth(W[:, atp[:k]])
-    sub_[f'somp_cov|{k}'] = orth(W[:, oc[:k]]); sub_[f'rand_atom|{k}'] = orth(W[:, torch.randperm(m)[:k]])
+    ER[f'md_task|{k}'] = ('orth', orth(W[:, md.argsort(descending=True)[:k]])); ER[f'atp|{k}'] = ('orth', orth(W[:, atp[:k]]))
+    ER[f'somp_cov|{k}'] = ('orth', orth(W[:, oc[:k]]))
+for k in [6, 20]: ER[f'cert_both|{k}'] = ('orth', orth(W[:, ob[:k]]))
+ER['rand_atom|50'] = ('orth', orth(W[:, torch.randperm(m)[:50]])); ER['gauss|50'] = ('orth', orth(torch.randn(d, 50, device=dev)))
+ER['leace_somp|20'] = ('leace', leace_coords(ER['somp_cov|20'][1], Sxy))
+# the same dense and sparse subspaces for the other (non-behavioural) targets
+for tname, (yv, c_) in TARGETS.items():
+    Yt = Fn.one_hot(yv[tr], c_).double().to(dev); St = Xc.T @ (Yt - Yt.mean(0)) / len(tr); ot = somp(St, 20)
+    ER[f'{tname}:dense_beta|0'] = ('orth', orth(ridge(St, 1e-2))); ER[f'{tname}:dense_cov|0'] = ('orth', orth(St))
+    ER[f'{tname}:somp_cov|20'] = ('orth', orth(W[:, ot])); ER[f'{tname}:leace_somp|20'] = ('leace', leace_coords(ER[f'{tname}:somp_cov|20'][1], St))
 print('selections done', f'{time.time()-t0:.0f}s', flush=True)
+# ---------------- diagnostics: unembedding alignment and dictionary conditioning ----------------
+Wout = model.get_output_embeddings().weight.float()
+if a.task == 'ioi':
+    Ud = torch.cat([(Wout[CAND[j, 1]] - Wout[CAND[j, 0]])[None] for j in tr[:500]], 0).T
+else:
+    Ud = (Wout[CAND[0, 1:]] - Wout[CAND[0, 0]][None]).T
+Uo = orth(Ud)
+def cosines(Q): return torch.linalg.svdvals(Q.T @ Uo).cpu().tolist()
+diag = dict(unembed_rank=int(Uo.shape[1]))
+for kname in ['dense_cov|0', 'dense_beta|0', 'somp_cov|20', 'md_task|50', 'atp|20']:
+    diag[f'cos_unembed:{kname}'] = cosines(ER[kname][1])
+diag['cos_cov_vs_beta'] = torch.linalg.svdvals(ER['dense_cov|0'][1].T @ ER['dense_beta|0'][1]).cpu().tolist()
+def cond(sel):
+    G = W[:, sel].T @ W[:, sel]; off = (G - torch.eye(len(sel), device=dev)).abs().max()
+    return dict(lam_min=float(torch.linalg.eigvalsh(G.double())[0]), max_coherence=float(off))
+diag['gram_cert20'] = cond(oc[:20]); diag['gram_md50'] = cond(md.argsort(descending=True)[:50].tolist()); diag['gram_atp20'] = cond(atp[:20].tolist())
+diag['gram_cert_both6'] = cond(ob[:6])
 # ---------------- DAS: learn an orthonormal k-dim subspace by interchange-intervention training ----------------
 def das(k, steps):
     A = torch.nn.Parameter(torch.randn(d, k, device=dev) * 0.01); opt = torch.optim.Adam([A], lr=5e-3)
     rng = np.random.RandomState(k)
-    for s in range(steps):
-        b = rng.choice(tr, 8); src = rng.choice(tr, 8)
-        Q, _ = torch.linalg.qr(A); hs = H[src]
+    for s_ in range(steps):
+        b = rng.choice(tr, 8); src_ = rng.choice(tr, 8)
+        Q, _ = torch.linalg.qr(A); hs = H[src_]
         def iv(h, Q=Q, hs=hs):
             h = h.clone(); cur = h[:, -1].float(); h[:, -1] = (cur + ((hs - cur) @ Q) @ Q.T).to(h.dtype); return h
-        lg = fwd([P_mmlu[j] for j in b], iv, grad=True)
-        loss = Fn.cross_entropy(lg, pred[src].to(dev)); opt.zero_grad(); loss.backward(); opt.step()
+        lg = fwd([P_mmlu[j] for j in b], iv, grad=True, cand=CAND[b])
+        loss = Fn.cross_entropy(lg, pred[src_].to(dev)); opt.zero_grad(); loss.backward(); opt.step()
     with torch.no_grad(): Q, _ = torch.linalg.qr(A)
     return Q.detach()
-for k in [1, 4, 16]: sub_[f'das|{k}'] = das(k, a.das_steps); print('das', k, f'{time.time()-t0:.0f}s', flush=True)
+for k in [1, 4, 16]: ER[f'das|{k}'] = ('orth', das(k, a.das_steps)); print('das', k, f'{time.time()-t0:.0f}s', flush=True)
 # ---------------- causal evaluation on the test fold ----------------
-Pte = [P_mmlu[j] for j in te]; Hte = H[te]; src = np.roll(np.arange(len(te)), 7)
+Pte = [P_mmlu[j] for j in te]; Cte = CAND[te]; Hte = H[te]; src = np.roll(np.arange(len(te)), 7)
+def apply(h, kind, P):
+    hf = h.float()
+    if kind == 'orth': return (hf - (hf @ P) @ P.T).to(h.dtype)
+    A_, mu_, Q_ = P
+    if Q_ is None: return (hf - (hf - mu_) @ A_.T).to(h.dtype)
+    u = hf @ Q_; return (hf - ((u - mu_) @ A_.T) @ Q_.T).to(h.dtype)
 @torch.no_grad()
-def letters_pred(fn):
-    return torch.cat([fwd(Pte[i:i + a.bs], fn).argmax(-1).cpu() for i in range(0, len(Pte), a.bs)])
+def task_pred(fn):
+    return torch.cat([fwd(Pte[i:i + a.bs], fn, cand=Cte[i:i + a.bs]).argmax(-1).cpu() for i in range(0, len(Pte), a.bs)])
 @torch.no_grad()
 def alp_logp(fn):
     return torch.cat([fwd(P_alp[i:i + a.bs], fn, full=True).log_softmax(-1).cpu() for i in range(0, 200, a.bs)])
-clean = letters_pred(None); clean_alp = alp_logp(None)
-res = dict(cell=a.cell, model=MODEL, layer=L, fold=a.fold, n_test=len(te), clean_acc=float((clean == gold[te]).float().mean()), methods={})
-for key, Q in sub_.items():
-    Q = Q.float()
-    abl = lambda h, Q=Q: (h.float() - (h.float() @ Q) @ Q.T).to(h.dtype)
-    pr = letters_pred(abl); kl = float((clean_alp.exp() * (clean_alp - alp_logp(abl))).sum(-1).mean())
-    out = []
-    for i in range(0, len(Pte), a.bs):
-        hs = Hte[src[i:i + a.bs]]
-        def sw(h, hs=hs, Q=Q):
-            h = h.clone(); cur = h[:, -1].float(); h[:, -1] = (cur + ((hs - cur) @ Q) @ Q.T).to(h.dtype); return h
-        out.append(fwd(Pte[i:i + a.bs], sw).argmax(-1).cpu())
-    ps = torch.cat(out); cs = clean[src]; diff = cs != clean
-    res['methods'][key] = dict(dim=int(Q.shape[1]), flip=float((pr != clean).float().mean()), acc=float((pr == gold[te]).float().mean()),
-                               swap=float((ps[diff] == cs[diff]).float().mean()), kl=kl)
-    print(key, res['methods'][key], flush=True)
+clean = task_pred(None); clean_alp = alp_logp(None)
+res = dict(cell=a.cell, task=a.task, model=MODEL, layer=L, fold=a.fold, n_test=len(te), clean_acc=float((clean == gold[te]).float().mean()), diag=diag, methods={})
+LASTK = {'dense_beta|0', 'dense_cov|0', 'somp_cov|20', 'md_task|50', 'atp|20', 'das|4', 'leace_full|0', 'cert_both|6'}
+for key, (kind, P) in ER.items():
+    pr = task_pred(lambda h, kind=kind, P=P: apply(h, kind, P))
+    kl = float((clean_alp.exp() * (clean_alp - alp_logp(lambda h, kind=kind, P=P: apply(h, kind, P)))).sum(-1).mean())
+    r = dict(flip=float((pr != clean).float().mean()), acc=float((pr == gold[te]).float().mean()), kl=kl)
+    if kind == 'orth':
+        r['dim'] = int(P.shape[1]); out = []
+        for i in range(0, len(Pte), a.bs):
+            hs = Hte[src[i:i + a.bs]]
+            def sw(h, hs=hs, Q=P):
+                h = h.clone(); cur = h[:, -1].float(); h[:, -1] = (cur + ((hs - cur) @ Q) @ Q.T).to(h.dtype); return h
+            out.append(fwd(Pte[i:i + a.bs], sw, cand=Cte[i:i + a.bs]).argmax(-1).cpu())
+        ps = torch.cat(out); cs = clean[src]; dfr = cs != clean
+        r['swap'] = float((ps[dfr] == cs[dfr]).float().mean()) if dfr.any() else float('nan')
+    if key in LASTK:
+        def last(h, kind=kind, P=P): h = h.clone(); h[:, -1:] = apply(h[:, -1:], kind, P); return h
+        r['flip_last'] = float((task_pred(last) != clean).float().mean())
+    res['methods'][key] = r; print(key, r, flush=True)
 res['secs'] = time.time() - t0
 json.dump(res, open(OUTF + '.tmp', 'w')); os.replace(OUTF + '.tmp', OUTF); print('saved', f'{time.time()-t0:.0f}s')
