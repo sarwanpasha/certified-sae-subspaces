@@ -11,7 +11,7 @@ from scipy.stats import fisher_exact
 ap = argparse.ArgumentParser(); ap.add_argument('--root', default=os.environ.get('CERTSAE_ROOT', './outputs'))
 ap.add_argument('--layer', type=int, required=True); ap.add_argument('--mmseqs', default='mmseqs'); ap.add_argument('--bs', type=int, default=32); ap.add_argument('--cluster_only', action='store_true')
 a = ap.parse_args(); t0 = time.time(); dev = 'cuda'; L = a.layer
-OUTF = f'{a.root}/results/esm2_rev/L{L}.json'; os.makedirs(os.path.dirname(OUTF), exist_ok=True)
+OUTF = f'{a.root}/results/esm2_rev2/L{L}.json'; os.makedirs(os.path.dirname(OUTF), exist_ok=True)
 if os.path.exists(OUTF): sys.exit(0)
 torch.manual_seed(0); np.random.seed(0)
 DD = f'{a.root}/data/esm2_sites'; D = torch.load(f'{DD}/data.pt', weights_only=False)
@@ -128,4 +128,16 @@ for r_ in 'HCDEKRSTYNQG':
     orr, p = fisher_exact(tab); per_aa[r_] = dict(site=wilson(tab[0][0], int(s1.sum())), nonsite=wilson(tab[1][0], int(s0.sum())), odds_ratio=float(orr), p=float(p))
 res['enrich']['per_residue'] = per_aa
 print(res['enrich'], flush=True)
+# per-atom specificity of the selected atoms, and the set-level test restricted to atoms that fire at fewer than half of the residues
+per = []; spec = []
+for f_ in range(5):
+    ti = POOL['idx'][f_]; st, af = y[ti], aa[ti]; keep = [j for j, i_ in enumerate(POOL['sel'][f_]) if POOL['rate'][f_][i_] < 0.5]
+    spec.append(POOL['top'][f_][:, keep].any(1) if keep else np.zeros(len(ti), dtype=bool))
+    for j, i_ in enumerate(POOL['sel'][f_]):
+        fire = POOL['top'][f_][:, j]
+        per.append(dict(fold=f_, atom=int(i_), rank=j, or_mh=float(np.exp(mh_logor(fire, st, af))), rate_site=float(fire[st == 1].mean()), rate_nonsite=float(fire[st == 0].mean()), train_rate=float(POOL['rate'][f_][i_])))
+spec = np.concatenate(spec); res['per_atom'] = per
+res['enrich_specific'] = dict(mh_or=float(np.exp(mh_logor(spec, site, aat))), rate_site=wilson(int(spec[site == 1].sum()), int((site == 1).sum())), rate_nonsite=wilson(int(spec[site == 0].sum()), int((site == 0).sum())),
+                              rate_catalytic=wilson(int(spec[kt == 'active'].sum()), int((kt == 'active').sum())), n_specific=int(sum(p['train_rate'] < 0.5 for p in per)))
+print(res['enrich_specific'], flush=True)
 res['secs'] = time.time() - t0; json.dump(res, open(OUTF + '.tmp', 'w')); os.replace(OUTF + '.tmp', OUTF); print('saved')
