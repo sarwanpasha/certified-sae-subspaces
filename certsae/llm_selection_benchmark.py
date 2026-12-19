@@ -222,7 +222,7 @@ def full_eval(kind, P, kl=True):
     return r
 
 # ======================= mode: sel =======================
-KS = [5, 20]; POOL = 2048; res['sel'] = {}; res['dense'] = {}; res['time'] = {}
+KS = [5, 10, 20]; POOL = 2048; res['sel'] = {}; res['dense'] = {}; res['time'] = {}
 Sh = Wi.float()                      # Sigma^{1/2}
 Tcov = (Sxy / Sxy.norm()).float()
 Tboth = torch.cat([Sxy / Sxy.norm(), beta / beta.norm()], 1).float()
@@ -340,10 +340,7 @@ pool_e = cand_pool(Tcov, W); pool_s = cand_pool((Sh @ Tcov), Wsig)
 for k in KS:
     SEL[f'cert|{k}'] = timed(f'cert|{k}', lambda k=k: greedy(Tcov, W, k))
     SEL[f'certsig|{k}'] = timed(f'certsig|{k}', lambda k=k: greedy(Sh @ Tcov, Wsig, k))
-    SEL[f'cert_sw|{k}'] = timed(f'cert_sw|{k}', lambda k=k: swap_refine(Tcov, W, SEL[f'cert|{k}'], pool_e)[0])
-    SEL[f'certsig_sw|{k}'] = timed(f'certsig_sw|{k}', lambda k=k: swap_refine(Sh @ Tcov, Wsig, SEL[f'certsig|{k}'], pool_s)[0])
-    SEL[f'certboth_sw|{k}'] = timed(f'certboth_sw|{k}', lambda k=k: swap_refine(Sh @ Tboth, Wsig, greedy(Sh @ Tboth, Wsig, k), pool_s)[0])
-    for dl, nm in [(0.03, 'certr03'), (0.1, 'certr10'), (0.3, 'certr30'), (1.0, 'certr100')]:
+    for dl, nm in [(0.3, 'certr30'), (1.0, 'certr100')]:
         SEL[f'{nm}|{k}'] = timed(f'{nm}|{k}', lambda k=k, dl=dl: greedy_ratio(Tcov, k, dl))
     SEL[f'md|{k}'] = md.argsort(descending=True)[:k].tolist()
     SEL[f'anova|{k}'] = anova.argsort(descending=True)[:k].tolist()
@@ -358,8 +355,42 @@ for key, S in SEL.items():
     Q = orth(W[:, S])
     r = full_eval('orth', Q); r['eta_eucl'] = energy(Tcov, W, S); r['eta_sigma'] = energy(Sh @ Tcov, Wsig, S)
     r['secs'] = res['time'].get(key); res['sel'][key] = r; print(key, r, flush=True)
-    rl = full_eval('leace', leace_coords(Q, Sxy)); res['sel'][key + '+leace'] = rl; print(key + '+leace', rl, flush=True)
+    Qp = orth(Q @ (Q.T @ Sxy.float()))
+    rp = full_eval('orth', Qp); rp['eta_eucl'] = r['eta_eucl']; res['sel'][key + '+proj'] = rp; print(key + '+proj', rp, flush=True)
     save()
+# rank sweep inside the sparse support: erase only the top-r target directions spanned by the atoms
+for key in [f'{nm}|20' for nm in ['cert', 'certsig', 'atp', 'dassparse', 'glasso', 'ksparse']]:
+    if key not in SEL: continue
+    Qs = orth(W[:, SEL[key]]); U_, _, _ = torch.linalg.svd((Qs @ (Qs.T @ Sxy.float())).double(), full_matrices=False)
+    for r_ in (1, 2):
+        rr = full_eval('orth', U_[:, :r_].float()); res['sel'][f'{key}+p{r_}'] = rr
+        print(f'{key}+p{r_}', rr, flush=True)
+    save()
+# within-class covariance path: the regularized discriminant direction
+lab_tr = pred[tr].to(dev)
+Xw = Xc.clone()
+for cc in range(C):
+    msk = (lab_tr == cc)
+    if int(msk.sum()) > 1: Xw[msk] = Xtr[msk] - Xtr[msk].mean(0)
+Sigw = Xw.T @ Xw / len(tr)
+for al in [10.0, 3.0, 1.0, 0.3, 0.1, 0.03, 0.01]:
+    Qw = orth(ridge(Sxy, al, Sigw).float())
+    res['dense'][f'ridgew|{al}'] = full_eval('orth', Qw)
+    print(f'ridgew|{al}', res['dense'][f'ridgew|{al}'], flush=True)
+save()
+# ridge path of dense targets: alpha large recovers the covariance subspace, alpha small the readout
+for al in [30.0, 10.0, 3.0, 1.0, 0.3, 0.1, 0.03, 0.01, 0.003]:
+    Qa = orth(ridge(Sxy, al).float())
+    res['dense'][f'ridge|{al}'] = full_eval('orth', Qa)
+    print(f'ridge|{al}', res['dense'][f'ridge|{al}'], flush=True)
+save()
+# large sparse supports with rank-restricted erasure: collateral is set by the rank, not by k
+for kk in [50, 100]:
+    Sb = timed(f'cert|{kk}', lambda kk=kk: greedy(Tcov, W, kk))
+    Qs = orth(W[:, Sb]); Qp = orth(Qs @ (Qs.T @ Sxy.float()))
+    rb = full_eval('orth', Qp); rb['eta_eucl'] = energy(Tcov, W, Sb); rb['secs'] = res['time'].get(f'cert|{kk}')
+    res['sel'][f'cert|{kk}+proj'] = rb; print(f'cert|{kk}+proj', rb, flush=True)
+save()
 for key, M_ in [('cov', Sxy), ('beta', beta), ('both', torch.cat([Sxy / Sxy.norm(), beta / beta.norm()], 1))]:
     Q = orth(M_); res['dense'][key] = full_eval('orth', Q)
     res['dense'][key + '+leace'] = full_eval('leace', leace_full(M_)) if key != 'both' else full_eval('leace', leace_coords(Q, Sxy))
