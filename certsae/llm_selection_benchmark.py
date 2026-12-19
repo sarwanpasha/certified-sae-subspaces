@@ -236,6 +236,20 @@ def greedy(T, Wd, k):
         if Sel: sc[Sel] = -1
         i = int(sc.argmax()); Sel.append(i); q = Rw[:, i] / nr[i].sqrt(); Q = torch.cat([Q, q[:, None]], 1); R = R - q[:, None] @ (q[None] @ R)
     return Sel
+SigF = Sig.float()
+def sig_mm(A, cs=32768): return torch.cat([SigF @ A[:, i:i + cs] for i in range(0, A.shape[1], cs)], 1)
+vbar = float((W * sig_mm(W)).sum(0).mean())     # mean variance carried by one atom direction
+def greedy_ratio(T, k, delta):
+    """Greedy on captured target energy per unit of removed variance (Proposition spectral, part b)."""
+    T = (T / T.norm()).float(); R = T.clone(); Q = torch.zeros(d, 0, device=dev); Sel = []
+    for _ in range(k):
+        Rw = W - Q @ (Q.T @ W); nr = (Rw ** 2).sum(0)
+        g = ((R.T @ Rw) ** 2).sum(0) / nr.clamp_min(1e-10)
+        v = (Rw * sig_mm(Rw)).sum(0) / nr.clamp_min(1e-10)
+        sc = g / (v + delta * vbar); sc[nr < 1e-8] = -1; sc[g <= 0] = -1
+        if Sel: sc[Sel] = -1
+        i = int(sc.argmax()); Sel.append(i); q = Rw[:, i] / nr[i].sqrt(); Q = torch.cat([Q, q[:, None]], 1); R = R - q[:, None] @ (q[None] @ R)
+    return Sel
 def energy(T, Wd, S):
     if not S: return 0.0
     Q = orth(Wd[:, S]); return float(((Q.T @ T) ** 2).sum())
@@ -329,6 +343,8 @@ for k in KS:
     SEL[f'cert_sw|{k}'] = timed(f'cert_sw|{k}', lambda k=k: swap_refine(Tcov, W, SEL[f'cert|{k}'], pool_e)[0])
     SEL[f'certsig_sw|{k}'] = timed(f'certsig_sw|{k}', lambda k=k: swap_refine(Sh @ Tcov, Wsig, SEL[f'certsig|{k}'], pool_s)[0])
     SEL[f'certboth_sw|{k}'] = timed(f'certboth_sw|{k}', lambda k=k: swap_refine(Sh @ Tboth, Wsig, greedy(Sh @ Tboth, Wsig, k), pool_s)[0])
+    for dl, nm in [(0.03, 'certr03'), (0.1, 'certr10'), (0.3, 'certr30'), (1.0, 'certr100')]:
+        SEL[f'{nm}|{k}'] = timed(f'{nm}|{k}', lambda k=k, dl=dl: greedy_ratio(Tcov, k, dl))
     SEL[f'md|{k}'] = md.argsort(descending=True)[:k].tolist()
     SEL[f'anova|{k}'] = anova.argsort(descending=True)[:k].tolist()
     SEL[f'atp|{k}'] = atp[:k].tolist()
