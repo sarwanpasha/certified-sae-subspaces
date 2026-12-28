@@ -194,7 +194,18 @@ steps are scored on validation and test. The aggregator applies one validation-o
 starts (fewest steps whose validation interchange rate is within 0.02 of the best) and reports
 paired test differences.
 
-### 3.5 Probe-level analysis, layer study, synthetic and protein studies
+### 3.5 Jacobian measurement and Stein check
+
+```bash
+python jacobian_stein_check.py --mode sel --task mmlu --cell gemma_L40 --fold 0 --root ./outputs_jac
+```
+
+Backpropagates the answer logits to the last-token activation over 512 training prompts, stores
+the principal cosines between the cross-covariance subspace and the covariance-transported mean
+Jacobian (`diag.cos_S_SigG`) and the raw gradient subspace (`diag.cos_S_G`), and evaluates the
+gradient subspace and a Jacobian-read oblique eraser as controls.
+
+### 3.6 Probe-level analysis, layer study, synthetic and protein studies
 
 ```bash
 python extract.py --model google/gemma-2-9b-it --tag gemma9b
@@ -273,6 +284,7 @@ an adversarial direction and not the answer variable.
 | `certsae/validated_warm_start.py` | training paths with a held-out validation split, ridge closed forms |
 | `certsae/protein_das.py`, `certsae/protein_validated_warm_start.py` | the same comparisons on ESM-2 masked-residue prediction |
 | `certsae/aggregate_generalization.py`, `certsae/aggregate_validated_paths.py` | paired statistics for the two studies above |
+| `certsae/jacobian_stein_check.py` | mean logit Jacobian, Stein-identity check, gradient-subspace and oblique-eraser controls |
 | `certsae/null_target_controls.py` | gradient second-moment and iterated-erasure controls |
 | `certsae/llm_baselines.py`, `certsae/llm_revision.py`, `certsae/llm_revision2.py` | DAS, attribution patching, INLP, ridge path, erasure probes, sample-size scaling |
 | `certsae/extract.py`, `certsae/analyze.py`, `certsae/causal2.py`, `certsae/saes.py` | activation extraction, probe-level sufficiency and necessity, layer study, SAE loaders |
